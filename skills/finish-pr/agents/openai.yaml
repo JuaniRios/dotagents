@@ -1,6 +1,0 @@
-interface:
-  display_name: "Finish PR Review"
-  short_description: "Address feedback, converge Rain Marvin reviews (merge personal repos)"
-  default_prompt: "Use $finish-pr to address feedback and finish review on these PRs."
-policy:
-  allow_implicit_invocation: true
