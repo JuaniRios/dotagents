@@ -76,7 +76,7 @@ file; a tool wanted on one goes in that host's entry point.
 | Nushell config | `home/shell.nix` | `programs.nushell.extraConfig` |
 | Nushell PATH entry | `home/shell.nix` | `programs.nushell.extraEnv` |
 | Starship prompt | `home/dotfiles/starship.toml` | (see starship caveat below) |
-| Karabiner rule/device | `home/dotfiles/karabiner.json` | (validate JSON after edit) |
+| Karabiner rule/device | `home/dotfiles/karabiner.json` | (live link, no rebuild; validate JSON after edit) |
 | Ghostty setting | `home/ghostty.nix` | `home.file...text` (nix string interpolation) |
 | macOS system default | `modules/darwin/system-defaults.nix` | `system.defaults.*` |
 | Nix/Lix setting (mac) | `modules/darwin/nix.nix` | `environment.etc."nix/nix.custom.conf".text` |
@@ -133,10 +133,21 @@ open(p,'w').write(s)
 "
 ```
 
-### Karabiner is read-only
-`karabiner.json` is symlinked from the nix store (via `xdg.configFile`).
-Karabiner's Settings GUI cannot save changes — all edits must go through the
-repo. After editing, validate JSON:
+### Karabiner config is a live link to the repo
+`~/.config/karabiner/karabiner.json` is an out-of-store symlink
+(`mkOutOfStoreSymlink` in `home/dotfiles.nix`) to
+`~/Github/nix-darwin-config/home/dotfiles/karabiner.json`, not a nix-store
+copy. So:
+
+- Karabiner's Settings UI can save. Its changes appear as a git diff in the
+  repo; commit them like any other edit.
+- Direct edits to the repo file take effect at once. No `rebuild` needed
+  (only the link itself needs a rebuild if it changes).
+- If `~/.config/karabiner/karabiner.json` is ever a regular file instead of a
+  symlink, Karabiner replaced the link on save. Tell the user; the fix is to
+  link the whole `~/.config/karabiner` directory instead.
+
+After a manual edit, validate JSON:
 
 ```bash
 python3 -c "import json; json.load(open('home/dotfiles/karabiner.json')); print('valid')"
