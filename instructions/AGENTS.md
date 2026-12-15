@@ -98,3 +98,28 @@ In T3 Code, the main session only coordinates. It does not do the work itself.
   delegates. One exception: any agent, a delegate included, runs the
   Gemini 4 Neon drafter (T3 `antigravity` delegate or `agy`) that
   `write-as-me` requires for a writeup.
+
+## Ops wallets (S01 vs T0 — never mix)
+
+Juan keeps two strictly separated local Foundry ops wallets under `~/.config/`.
+Load the `ops-wallets` skill before any `cast send`, `cast wallet sign`, or
+funding action using these wallets.
+
+| Entity | Checksummed address | Keystore dir | Use ONLY for |
+| --- | --- | --- | --- |
+| **S01 Issuer** | `0xFf6eD5F3783BD66f26F0eC95E62B07a8CFE56b63` | `~/.config/s01-ops-wallet` (legacy symlink `~/.config/zerog-ops-wallet`) | S01 Issuer only: S01 Safe delegate on all 6 S01 Safes, `s01.*` / `st0x.deploy` / issuer gas, S01 token-owner ops |
+| **T0 Trade** | `0x016F2CCa8f03f1103e5CB46Ba52c9c3fb63Dc719` | `~/.config/t0-ops-wallet` | T0 Trade only: `t0.*` / `st0x.bebop` / `st0x.liquidity` / T0 maker gas, T0 hook deploys, T0 staging/prod funding |
+
+Hard legal and compliance rules:
+
+- **Legally separate entities.** NEVER use S01's wallet for T0 work or T0's
+  wallet for S01 work.
+- **Zero on-chain link.** NEVER transfer funds directly between the S01 and T0
+  ops wallets. Keep their on-chain graphs completely separate.
+- **Ambiguous entity = STOP.** If an on-chain action's owning entity (T0 vs S01)
+  is unclear or spans both, STOP and ask Juan before signing or sending.
+- **Verify before every sign or send.** Before any `cast send` or
+  `cast wallet sign`, explicitly verify the keystore path and the derived
+  `--from` address match the intended entity's full checksummed address.
+- **No secret leaks.** Never print private keys, keystore JSON contents, or
+  passwords. Always use `--keystore <file> --password-file <file>`.
