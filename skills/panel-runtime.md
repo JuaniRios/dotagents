@@ -63,7 +63,7 @@ Max preflight below drops it:
 |---|---|
 | opus 5.5 | Max preflight below |
 | sol 6.1 | `codex login status` exits 0 |
-| Cursor Grok 4.7, composer 2.5 | `cursor-agent status` prints `Logged in` |
+| Cursor Grok 4.7, composer 2.5 | `cursor-agent models` exits 0 and lists the lane's id (`cursor-agent status` is not enough: on 2026-12-18 it printed `Logged in` while every call failed with `Authentication required`) |
 | Gemini 4 Neon, flash 3.8 | `agy models` exits 0 (it fails fast when logged out; a lane would sit at a login prompt) |
 | Kimi K3.1 Pro | `kimi -m kimi-code/k3.1-pro -p "Reply with OK" < /dev/null` exits 0 and prints `OK` (no status command; a logged-out CLI exits non-zero) |
 
@@ -142,9 +142,13 @@ env -u ANTHROPIC_API_KEY claude -p --model claude-opus-5-5 \
   --output-format json --json-schema "$SCHEMA_INLINE" \
   "$(cat "$promptPath")"
 
-# sol 6.1 — file schema. Codex strict output needs every property in
+# sol 6.1 — file schema. Codex strict output needs
+# `"additionalProperties": false` on every object and every property in
 # `required`; optional fields are nullable instead (`file`, `line_start`,
-# `line_end`). Keep it that way when editing the schema.
+# `line_end`). Keep it that way when editing any panel schema: a
+# non-strict schema makes the lane fail and retry (2026-12-18, council).
+# The read-only sandbox has no network: the lane cannot call RPCs or
+# fetch URLs, so put any live data the review needs into the artifact.
 # Account: ccx (CODEX_HOME=~/.codex). If its output says "hit your usage
 # limit", sol 6.1 is unavailable: substitute (above).
 # ccx is a nushell function, so set CODEX_HOME explicitly from bash.
@@ -472,11 +476,60 @@ child).
 
 ## Council lanes (council-eval)
 
-One generalist each: opus 5.5, sol 6.1, Kimi K3.1 Pro, Cursor Grok 4.7,
-composer 2.5, and flash 3.8. Council drops an unavailable model instead of substituting it: its point is one
-answer per distinct model. No specialists or re-review. Use the shared wrappers
-and Max preflight above; `council-eval` owns only its artifact prompt and
-deterministic report.
+Council runs the **latest flagship of each provider**, not the panel
+catalogue above. The catalogue stays pinned for review panels; council
+does not change it. Council drops an unavailable model instead of
+substituting it: its point is one answer per distinct model. No
+specialists or re-review. Use the shared wrappers, envelope extraction,
+snapshot rule, and Max preflight above with the council model id in
+place of the catalogue id. `council-eval` owns only its artifact prompt,
+its schema, and the deterministic report.
+
+### Council model table
+
+Each lane runs exactly the id in this table. Verified 2026-12-18.
+
+| Lane | Provider | Model | Exact id and effort | Through |
+|---|---|---|---|---|
+| `council-anthropic` | Anthropic | Fable 5.2 | `claude-fable-5-2` | native Claude child, else `env -u ANTHROPIC_API_KEY claude -p --model claude-fable-5-2` |
+| `council-openai` | OpenAI | GPT-6.3-Astra | `gpt-6.3-astra`, `model_reasoning_effort="high"` | native Codex child, else the sol wrapper with `-m gpt-6.3-astra` |
+| `council-moonshot` | Moonshot | Kimi K3.1 Pro | `kimi-code/k3.1-pro`, high (config default) | native Kimi child, else the Kimi wrapper |
+| `council-xai` | xAI (Cursor subscription) | Cursor Grok 4.7 | `grok-4.7-high` | `cursor-agent` wrapper |
+| `council-cursor` | Cursor | composer 2.5 | `composer-2.5` | `cursor-agent` wrapper, separate process |
+| `council-google` | Google | Gemini 4 Neon | `gemini-4-neon-high` | native Agy child, else the Agy snapshot wrapper with `--model gemini-4-neon-high` |
+
+Gemini 4 Neon has a lane of its own here, the one exception to the
+"substitute only" rule above. flash 3.8 is gone: `agy models` (agy
+1.6.0, 2026-12-18) lists no flash model, and `gemini-3.8-flash-high`
+fails as an unknown model.
+
+### Latest-flagship rule
+
+The flagship is the newest, most capable general model the provider's
+own CLI lists for this account. Not a fast, mini, highspeed, or legacy
+variant, and not another lab's model resold by the CLI. Resolve it only
+from the CLI, never from memory:
+
+| Provider | Resolve with | Pick |
+|---|---|---|
+| Anthropic | `claude --help` (`--model` aliases) and `env -u ANTHROPIC_API_KEY claude -p --model fable --output-format json "Reply OK" < /dev/null \| jq -r '.modelUsage \| keys[]'` | The non-Haiku id behind the top-tier alias (`fable` on 2026-12-18; Fable is above Opus) |
+| OpenAI | `CODEX_HOME=~/.codex codex debug models \| jq -r '.models[] \| select(.visibility=="list") \| "\(.priority) \(.slug) \(.description)"' \| sort -n` | The `list` model with the lowest priority ("most capable") |
+| Moonshot | `grep '^\[models\.' ~/.kimi-code/config.toml` | Highest `k<N>-pro` id, not `-highspeed` |
+| xAI, Cursor | `cursor-agent models` (needs a working Cursor login) | Highest `grok-<N>` (with the `-high` effort suffix it lists) and highest `composer-<N>` |
+| Google | `agy models`, plus agy's own guide (`~/.gemini/antigravity-cli/builtin/skills/antigravity_guide/SKILL.md`), which names the flagship | Highest `gemini-<N>-neon` at `-high` |
+
+**Per run (drift check).** During preflight, check that each table id
+still appears in its provider's list (Anthropic: skip; it has no list
+command). If an id is missing, that lane fails fast like any other
+model error: record `reviewer_error` ("pinned id no longer listed") and
+drop the lane. Never switch to an unpinned id mid-run. If the list shows
+a newer flagship than the table, still run the table id and add a
+`Stale pin:` line to the report naming the newer id.
+
+**Refresh.** When a run reports a stale pin or a missing id, run the
+resolve commands, smoke-test each new id with the council schema
+(`codex` must accept the strict schema; every lane must return valid
+JSON), then update this table and its date through `edit-skill`.
 
 ## Shared prompt base (code review)
 

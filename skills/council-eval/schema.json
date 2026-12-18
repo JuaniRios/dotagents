@@ -1,6 +1,10 @@
 {
   "type": "object",
-  "required": ["findings"],
+  "required": [
+    "findings",
+    "clean_reason",
+    "reviewer_error"
+  ],
   "properties": {
     "findings": {
       "type": "array",
@@ -16,11 +20,21 @@
           "confidence"
         ],
         "properties": {
-          "title": { "type": "string" },
+          "title": {
+            "type": "string"
+          },
           "severity": {
-            "enum": ["critical", "high", "medium", "low", "nit"]
+            "type": "string",
+            "enum": [
+              "critical",
+              "high",
+              "medium",
+              "low",
+              "nit"
+            ]
           },
           "category": {
+            "type": "string",
             "enum": [
               "consistency",
               "goal",
@@ -30,14 +44,34 @@
               "cost"
             ]
           },
-          "finding": { "type": "string" },
-          "why_it_matters": { "type": "string" },
-          "recommended_fix": { "type": "string" },
-          "confidence": { "type": "integer" }
-        }
+          "finding": {
+            "type": "string"
+          },
+          "why_it_matters": {
+            "type": "string"
+          },
+          "recommended_fix": {
+            "type": "string"
+          },
+          "confidence": {
+            "type": "integer"
+          }
+        },
+        "additionalProperties": false
       }
     },
-    "clean_reason": { "type": "string" },
-    "reviewer_error": { "type": "string" }
-  }
+    "clean_reason": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "reviewer_error": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "additionalProperties": false
 }
