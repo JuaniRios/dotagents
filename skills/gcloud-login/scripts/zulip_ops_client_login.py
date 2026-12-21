@@ -22,6 +22,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Optional, Sequence
 import urllib.error
@@ -41,30 +42,37 @@ from zulip_remote_login import (
     code_only_replies,
     telegram_transport,
     host_label,
+    message_text,
+    open_until,
     raise_interrupted,
     read_pty,
     sanitize,
+    seconds_until_end_of_day,
     spawn_gcloud as spawn_pty,
     terminate_child,
     wait_for_gcloud as wait_for_child,
 )
 
 
-DEFAULT_TIMEOUT_SECONDS = 15 * 60
 # The wrapper fetches master and may rebuild the client before it prints a URL.
 DEFAULT_BUILD_TIMEOUT_SECONDS = 20 * 60
 POLL_SECONDS = 5.0
 CLIENT_EXIT_GRACE_SECONDS = 180.0
+READY_POLL_SECONDS = 15.0
+# The helper stops this long before a client's own link limit, so a reply
+# never reaches a client that is about to exit.
+LINK_MARGIN_SECONDS = 15
 
 # Per client: the wrapper command, its token cache directory, the Google account
-# org, the reply deadline the client itself enforces, and a read-only check.
+# org, how long the client itself waits after it prints its link (None: it
+# waits without limit), and a read-only check.
 CLIENTS = {
     "liquidity": {
         "command": "st0x-liquidity-client",
         "cache_dir": "st0x-liquidity-client",
         "org": "T0",
         "domain": "t0trade.com",
-        "reply_minutes": 15,
+        "link_minutes": None,
         "check": "read resource health",
     },
     "issuance": {
@@ -72,7 +80,7 @@ CLIENTS = {
         "cache_dir": "st0x-issuance-client",
         "org": "S01",
         "domain": "s01issuer.com",
-        "reply_minutes": 5,
+        "link_minutes": 5,
         "check": "read orchestrator-health",
     },
 }
@@ -136,8 +144,21 @@ def mtime(path: Path) -> Optional[int]:
         return None
 
 
-def login_message(client: str, target: str, env: str, request_id: str, url: str) -> str:
+class ReplyTimeout(LoginError):
+    """No matching reply arrived while the sign-in link was open."""
+
+
+def login_message(
+    client: str, target: str, env: str, request_id: str, url: str, until: str
+) -> str:
     spec = CLIENTS[client]
+    if spec["link_minutes"] is None:
+        life = f"This request stays open until {until}."
+    else:
+        life = (
+            f"This link works for {spec['link_minutes']} minutes. If it runs out, "
+            "the bot asks again when you are ready."
+        )
     return (
         f"**{spec['org']} {client} client sign-in needed** (`{env}`)\n\n"
         f"`{spec['command']}` is waiting on {target}. Sign in with your "
@@ -148,7 +169,7 @@ def login_message(client: str, target: str, env: str, request_id: str, url: str)
         "bar and reply to this private bot DM with only the address, with no "
         "other text.\n\n"
         f"Request: `{request_id}`\n\n"
-        f"This request expires in {spec['reply_minutes']} minutes. When the sign-in ends, whether it "
+        f"{life} When the sign-in ends, whether it "
         "succeeds or fails, the bot permanently deletes this request and your "
         "reply."
     )
@@ -181,12 +202,13 @@ def run_login(
                     if match:
                         url = match.group(0).rstrip(".,)")
                         sign_in = SignIn(url)
+                        wait = reply_wait_seconds(args.client, args.timeout)
                         attempt.send_request(
-                            login_message(args.client, target, args.env, request_id, url)
+                            login_message(
+                                args.client, target, args.env, request_id, url, open_until(wait)
+                            )
                         )
-                        deadline = time.monotonic() + min(
-                            args.timeout, CLIENTS[args.client]["reply_minutes"] * 60
-                        )
+                        deadline = time.monotonic() + wait
                         next_poll = time.monotonic()
                         print(
                             "Sent a private sign-in request and waiting "
@@ -231,7 +253,7 @@ def run_login(
         if sign_in is None:
             raise LoginError("Timed out waiting for the client to print a sign-in URL")
         if reply_query is None:
-            raise LoginError("Timed out waiting for the private redirect reply")
+            raise ReplyTimeout("Timed out waiting for the private redirect reply")
 
         return_code, output = wait_for_child(
             process, master_fd, CLIENT_EXIT_GRACE_SECONDS, output
@@ -247,9 +269,17 @@ def run_login(
             )
         raise LoginError(f"The client did not complete the sign-in: {safe_tail.strip()}")
     except LoginError as error:
-        raise LoginError(sanitize(str(error), reply_query)) from None
+        raise type(error)(sanitize(str(error), reply_query)) from None
     finally:
         reply_query = None
+
+
+def reply_wait_seconds(client: str, timeout: float) -> float:
+    """How long one sign-in link waits for its reply, out of `timeout` seconds left."""
+    limit = CLIENTS[client]["link_minutes"]
+    if limit is None:
+        return timeout
+    return min(timeout, limit * 60 - LINK_MARGIN_SECONDS)
 
 
 class OpsClientZulipBot(ZulipBot):
@@ -257,6 +287,80 @@ class OpsClientZulipBot(ZulipBot):
         if after_message_id is None:
             return []
         return code_only_replies(self._recent_replies(), self.recipient, after_message_id)
+
+    def wait_for_word(
+        self, after_message_id: int, words: set[str], timeout: float
+    ) -> Optional[tuple[int, str]]:
+        """Blocks until the recipient sends one of `words` (any case) or the time runs out."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                messages = self._recent_replies().get("messages", [])
+            except LoginError:
+                messages = []
+            for message in sorted(messages, key=lambda item: int(item.get("id", 0))):
+                message_id = int(message.get("id", 0))
+                if message_id <= after_message_id:
+                    continue
+                if str(message.get("type", "")).lower() not in {"private", "direct"}:
+                    continue
+                if str(message.get("sender_email", "")).casefold() != self.recipient.casefold():
+                    continue
+                word = message_text(str(message.get("content", ""))).casefold()
+                if word in words:
+                    return message_id, word
+            time.sleep(min(READY_POLL_SECONDS, max(0.0, deadline - time.monotonic())))
+        return None
+
+
+def ready_message(client: str, target: str, env: str, until: str, expired: bool) -> str:
+    spec = CLIENTS[client]
+    lead = "The last sign-in link ran out. " if expired else ""
+    return (
+        f"**{spec['org']} {client} client sign-in needed** (`{env}`)\n\n"
+        f"{lead}`{spec['command']}` on {target} needs a sign-in with your "
+        f"{spec['org']} account `@{spec['domain']}`. Its link works for only "
+        f"{spec['link_minutes']} minutes, so the bot sends it when you are ready.\n\n"
+        "Reply `ready` to this private bot DM when you can sign in.\n\n"
+        f"This request stays open until {until}. The bot then permanently deletes "
+        "it and your reply."
+    )
+
+
+def wait_until_ready(
+    args: argparse.Namespace, bot: Any, deleter: Any, timeout: float, expired: bool
+) -> bool:
+    """Asks the user to say `ready`, waits, and deletes both messages on every outcome."""
+    previous = {sig: signal.getsignal(sig) for sig in INTERRUPT_SIGNALS}
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, raise_interrupted)
+    sent = []  # type: list[int]
+    try:
+        try:
+            sent.append(
+                bot.dm(ready_message(args.client, host_label(), args.env, open_until(timeout), expired))
+            )
+            print("Asked in the private chat whether the user is ready to sign in.", flush=True)
+            answer = bot.wait_for_word(sent[0], {"ready"}, timeout)
+        except LoginError:
+            raise
+        except Exception as error:  # noqa: BLE001 - never leak a traceback
+            raise LoginError(f"Could not ask for the ready reply ({type(error).__name__})") from None
+        if answer is not None:
+            sent.append(answer[0])
+        return answer is not None
+    finally:
+        for sig in INTERRUPT_SIGNALS:
+            signal.signal(sig, signal.SIG_IGN)
+        try:
+            for message_id in sent:
+                try:
+                    deleter.delete(message_id)
+                except Exception:  # noqa: BLE001 - report, never abort cleanup
+                    print("error: Could not delete a ready message.", file=sys.stderr, flush=True)
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
 
 
 def run_attempt(
@@ -271,11 +375,13 @@ def run_attempt(
     failure = None  # type: Optional[str]
     process = None  # type: Optional[subprocess.Popen[bytes]]
     master_fd = None  # type: Optional[int]
+    attempt.reply_timed_out = False
     try:
         process, master_fd = spawn_pty(command)
         run_login(args, attempt, process, master_fd, token_before)
     except LoginError as error:
         failure = str(error)
+        attempt.reply_timed_out = isinstance(error, ReplyTimeout)
     except (KeyboardInterrupt, Interrupted):
         failure = "Sign-in interrupted before it completed"
     except Exception as error:  # noqa: BLE001 - never leak a traceback
@@ -330,13 +436,36 @@ def orchestrate(args: argparse.Namespace) -> int:
             "A cached refresh token already exists; run the client directly, or pass "
             "--force to sign in again"
         )
-    if args.force and token_path.exists():
-        token_path.unlink()
 
     # The wrapper is a nushell login-shell command, so run it through `nu -l`.
     spec = CLIENTS[args.client]
     command = [nu, "-l", "-c", f"{spec['command']} --env {args.env} {spec['check']}"]
-    return run_attempt(args, LoginAttempt(bot, deleter), command, mtime(token_path))
+    return sign_in_until(args, bot, deleter, command, token_path)
+
+
+def sign_in_until(
+    args: argparse.Namespace, bot: Any, deleter: Any, command: Sequence[str], token_path: Path
+) -> int:
+    """Keeps the sign-in open for `args.timeout` seconds.
+
+    A client with no link limit gets one request that waits the whole time. A
+    client that gives up on its link first asks for `ready`, sends the link
+    only then, and asks again each time a link runs out with no reply.
+    """
+    deadline = time.monotonic() + args.timeout
+    gated = CLIENTS[args.client]["link_minutes"] is not None
+    expired = False
+    while True:
+        if gated and not wait_until_ready(args, bot, deleter, deadline - time.monotonic(), expired):
+            raise LoginError("Timed out waiting for the private ready reply")
+        if args.force and token_path.exists():
+            token_path.unlink()
+        args.timeout = max(1.0, deadline - time.monotonic())
+        attempt = LoginAttempt(bot, deleter)
+        code = run_attempt(args, attempt, command, mtime(token_path))
+        if not (gated and attempt.reply_timed_out and time.monotonic() < deadline):
+            return code
+        expired = True
 
 
 class FakeOpsClientBot(FakeBot):
@@ -423,6 +552,66 @@ def self_test() -> int:
     assert run_attempt(args, LoginAttempt(bot, deleter), ["/bin/sh", "-c", "exit 3"], None) == 1
     assert bot.sent == [] and deleter.deleted == []
 
+    # A client with no link limit waits the whole time; one with a limit
+    # stops short of it.
+    assert reply_wait_seconds("liquidity", 50000) == 50000
+    assert reply_wait_seconds("issuance", 50000) == 5 * 60 - LINK_MARGIN_SECONDS
+    assert reply_wait_seconds("issuance", 20) == 20
+    assert "stays open until 23:10" in login_message("liquidity", "h", "staging", "r", "u", "23:10")
+    assert "works for 5 minutes" in login_message("issuance", "h", "production", "r", "u", "23:10")
+
+    class GatedBot(FakeOpsClientBot):
+        """Answers `ready` to the first `ready_answers` asks; the link gets no reply once."""
+
+        def __init__(self, good_reply: str, ready_answers: int) -> None:
+            super().__init__([])
+            self.good_reply = good_reply
+            self.ready_answers = ready_answers
+            self.asked = 0
+
+        def wait_for_word(self, after_message_id, words, timeout):
+            assert words == {"ready"}
+            self.asked += 1
+            if self.asked > self.ready_answers:
+                return None
+            if self.asked == 2:
+                # The second link gets its redirect reply.
+                self.replies.append((900, self.good_reply))
+            return 500 + self.asked, "ready"
+
+    good_reply = f"http://127.0.0.1:{port}/?state=goodstate&code=4%2Fcode"
+    with tempfile.TemporaryDirectory() as temp:
+        token = Path(temp) / "oauth-production.json"
+
+        # The first link runs out, the bot asks again, the second link works.
+        # Every ask, ready reply, request and redirect reply is deleted.
+        token.write_text("{}")
+        bot, deleter = GatedBot(good_reply, ready_answers=2), FakeDeleter()
+        args = argparse.Namespace(
+            client="issuance", env="production", timeout=30, build_timeout=20, force=True
+        )
+        original = CLIENTS["issuance"]["link_minutes"]
+        CLIENTS["issuance"]["link_minutes"] = (LINK_MARGIN_SECONDS + 2) / 60
+        try:
+            assert sign_in_until(args, bot, deleter, command, token) == 0
+            assert bot.asked == 2 and len(bot.sent) == 4, (bot.asked, bot.sent)
+            assert sorted(deleter.deleted) == sorted([*bot.sent, 501, 502, 900]), deleter.deleted
+            assert not token.exists(), "--force removes the old token once the user is ready"
+
+            # No `ready` before the deadline: the old token stays, the ask is deleted.
+            token.write_text("{}")
+            bot, deleter = GatedBot(good_reply, ready_answers=0), FakeDeleter()
+            args.timeout = 30
+            try:
+                sign_in_until(args, bot, deleter, command, token)
+            except LoginError:
+                pass
+            else:
+                raise AssertionError("no ready reply must fail")
+            assert deleter.deleted == bot.sent and len(bot.sent) == 1 and token.exists()
+        finally:
+            CLIENTS["issuance"]["link_minutes"] = original
+
     print("self-test passed")
     return 0
 
@@ -438,7 +627,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--telegram-env", default="~/.config/telegram-bot.env")
     parser.add_argument("--force", action="store_true", help="discard a cached refresh token")
     parser.add_argument(
-        "--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help=argparse.SUPPRESS
+        "--timeout", type=int, default=None, help=argparse.SUPPRESS
     )
     parser.add_argument(
         "--build-timeout", type=int, default=DEFAULT_BUILD_TIMEOUT_SECONDS, help=argparse.SUPPRESS
@@ -451,12 +640,15 @@ def main() -> int:
     args = build_parser().parse_args()
     if args.self_test:
         return self_test()
+    if args.timeout is None:
+        # A request stays open until the end of the local day.
+        args.timeout = seconds_until_end_of_day()
     try:
         return orchestrate(args)
     except LoginError as error:
         print(f"error: {sanitize(str(error))}", file=sys.stderr)
         return 1
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, Interrupted):
         print("error: Sign-in interrupted before any request was sent", file=sys.stderr)
         return 1
 

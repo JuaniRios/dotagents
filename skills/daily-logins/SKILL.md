@@ -101,8 +101,8 @@ python3 ~/Github/dotagents/skills/daily-logins/scripts/daily_logins.py
 - `--dry-run`: list the commands; send nothing, copy nothing, ask nothing.
 
 From an agent session, never start a run without Juan's say-so. Start it in
-the background and wait: each login can wait 5 to 15 minutes for Juan's
-reply. Tell the user which Telegram requests come, one at a time (gcloud T0,
+the background and wait: each request stays open until the end of the day
+(midnight on the host), and the next one comes only after Juan answers. Tell the user which Telegram requests come, one at a time (gcloud T0,
 gcloud S01, liquidity production, liquidity staging, issuance).
 
 ## What a run does
@@ -115,9 +115,11 @@ gcloud S01, liquidity production, liquidity staging, issuance).
    signed in. On `go` it says the requests are coming.
 3. Logs in, one Telegram exchange at a time: gcloud T0 with ADC, gcloud S01
    (then sets the active account back), then `--force` sign-ins of liquidity
-   production, liquidity staging, and issuance production. The issuance
-   client itself gives up 5 minutes after it prints its link; the others wait
-   15 minutes.
+   production, liquidity staging, and issuance production. Each request
+   stays open until the end of the day (midnight on the host), not 15
+   minutes. The issuance client itself gives up 5 minutes after it prints
+   its link, so its helper first asks Juan to reply `ready`, sends the link
+   only then, and asks again if the link runs out.
    Right after the last sign-in, the bot sends "You're done with the phone
    part" (or which sign-ins failed), because the checks below can take a
    long time before the report.

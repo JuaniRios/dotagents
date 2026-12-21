@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import base64
 import configparser
+import datetime as dt
 import fcntl
 import html
 from html.parser import HTMLParser
@@ -30,7 +31,6 @@ import urllib.request
 
 GOOGLE_URL_RE = re.compile(r"https://accounts\.google\.com/[^\s]+")
 ANY_URL_RE = re.compile(r"https://[^\s]+")
-DEFAULT_TIMEOUT_SECONDS = 15 * 60
 POLL_SECONDS = 5.0
 GCLOUD_EXIT_GRACE_SECONDS = 30.0
 
@@ -352,6 +352,18 @@ def host_label() -> str:
     return "an **unknown host**"
 
 
+def seconds_until_end_of_day(now: Optional[dt.datetime] = None) -> int:
+    """Seconds from now to local midnight: how long a request stays open by default."""
+    now = now or dt.datetime.now()
+    midnight = dt.datetime.combine(now.date() + dt.timedelta(days=1), dt.time())
+    return max(1, int((midnight - now).total_seconds()))
+
+
+def open_until(seconds: float) -> str:
+    """The local wall-clock time at which a wait of `seconds` that starts now ends."""
+    return (dt.datetime.now() + dt.timedelta(seconds=seconds)).strftime("%H:%M")
+
+
 def org_label(account: str) -> str:
     domain = account.rsplit("@", 1)[-1].casefold()
     if domain == "t0trade.com":
@@ -361,7 +373,7 @@ def org_label(account: str) -> str:
     return "UNKNOWN ORG"
 
 
-def login_message(target: str, account: str, request_id: str, url: str) -> str:
+def login_message(target: str, account: str, request_id: str, url: str, until: str) -> str:
     org = org_label(account)
     return (
         f"**{org} login code needed** (`{account}`)\n\n"
@@ -371,7 +383,7 @@ def login_message(target: str, account: str, request_id: str, url: str) -> str:
         "After Google displays the authorization code, reply to this private "
         "bot DM with only the copied code—no label, quotes, or other text.\n\n"
         f"Request: `{request_id}`\n\n"
-        "This request expires in 15 minutes. When the login ends, whether it "
+        f"This request stays open until {until}. When the login ends, whether it "
         "succeeds or fails, the bot permanently deletes this request and your "
         "code reply."
     )
@@ -489,7 +501,10 @@ def run_login(
                         if match:
                             url = match.group(0).rstrip(".,)")
                             attempt.send_request(
-                                login_message(target, args.account, request_id, url)
+                                login_message(
+                                    target, args.account, request_id, url,
+                                    open_until(deadline - time.monotonic()),
+                                )
                             )
                             next_poll = time.monotonic()
                             print(
@@ -837,7 +852,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--transport", choices=["zulip", "telegram"], default="zulip")
     parser.add_argument("--telegram-env", default="~/.config/telegram-bot.env")
     parser.add_argument(
-        "--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help=argparse.SUPPRESS
+        "--timeout", type=int, default=None, help=argparse.SUPPRESS
     )
     parser.add_argument("--update-adc", action="store_true")
     parser.add_argument("--self-test", action="store_true")
@@ -848,6 +863,9 @@ def main() -> int:
     args = build_parser().parse_args()
     if args.self_test:
         return self_test()
+    if args.timeout is None:
+        # A request stays open until the end of the local day.
+        args.timeout = seconds_until_end_of_day()
     try:
         return orchestrate(args)
     except LoginError as error:

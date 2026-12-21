@@ -86,8 +86,9 @@ back on.
 3. Confirm the helper and `~/.zuliprc-bot` are readable. Do not print either
    credential file or any environment values.
 4. Record the active account (`gcloud config get-value account`), then run
-   the helper with the chosen `ACCOUNT` and allow it to wait for up to 15
-   minutes:
+   the helper with the chosen `ACCOUNT`. The request stays open until the
+   end of the local day (midnight on the host), so run the helper in the
+   background and wait for it:
 
    ```bash
    set +x
@@ -162,13 +163,19 @@ python3 "$HOME/Github/dotagents/skills/gcloud-login/scripts/zulip_ops_client_log
   checks with `read resource health`. `--client issuance` signs in with the
   S01 account (`@s01issuer.com`) and checks with `read orchestrator-health`.
   The DM names the account.
-- The issuance client stops waiting after 5 minutes, so its reply deadline
-  is 5 minutes. The liquidity one is 15 minutes. Tell the user the deadline.
+- The liquidity request stays open until the end of the local day
+  (midnight on the host).
+- The issuance client itself stops waiting 5 minutes after it prints its
+  link. So the helper first sends a DM that asks the user to reply `ready`,
+  open until the end of the day. Only then does it start the client and send
+  the link, which works for 5 minutes. If the link runs out with no reply,
+  the helper asks for `ready` again, until the end of the day. It deletes
+  each ask and each `ready` reply.
 - The helper runs the check through `nu -l`. It allows 20 minutes for the
-  wrapper to fetch master and build before the URL appears. Then the reply
-  deadline starts.
+  wrapper to fetch master and build before the URL appears.
 - If a cached refresh token exists, the helper stops. Pass `--force` only when
-  the cached token is known to be bad. `--force` deletes it first.
+  the cached token is known to be bad. `--force` deletes it first (for
+  issuance, only after the `ready` reply).
 - IAP admits the account by Workspace group. Exit 0 means the sign-in worked
   and the check passed. If the sign-in worked but the check failed, the
   helper says so. That is an IAP, group or bot problem, not authentication.
@@ -184,7 +191,8 @@ python3 "$HOME/Github/dotagents/skills/gcloud-login/scripts/zulip_ops_client_log
 The bot DM starts with which login code it needs, `T0 login code needed`
 or `S01 login code needed`, so the user signs in with the right account.
 It also contains the target hostname, Google account, unique request ID,
-authorization link, 15-minute deadline, and the reply format:
+authorization link, the time until which the request stays open (the end
+of the local day), and the reply format:
 
 ```text
 AUTHORIZATION_CODE
@@ -194,7 +202,8 @@ The reply must be a private DM from `juan@rainlang.xyz` to Juan-Bot and must
 contain only the copied Google authorization code. The helper only considers
 messages newer than its bot request, extracts the code and reply message ID
 inside its own process, disables PTY echo, and submits the code once. The bot
-DM is the only message the helper sends: it sends no success, failure, or
+DM is the only message the helper sends (the issuance sign-in also sends its
+`ready` ask): it sends no success, failure, or
 timeout DM and reports the result on its own output instead.
 
 When the helper finishes, on every outcome (success, rejected code, timeout,
