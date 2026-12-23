@@ -33,6 +33,14 @@ GOOGLE_URL_RE = re.compile(r"https://accounts\.google\.com/[^\s]+")
 ANY_URL_RE = re.compile(r"https://[^\s]+")
 POLL_SECONDS = 5.0
 GCLOUD_EXIT_GRACE_SECONDS = 30.0
+# How often the wait loop checks whether another flow (daily-logins, a manual
+# login) already refreshed the account, so it can stop and clean up.
+ELSEWHERE_CHECK_SECONDS = 20.0
+# How long the helper waits for a live daily-logins run that covers its account.
+DAILY_LOGINS_WAIT_SECONDS = 45 * 60
+DAILY_LOGINS_POLL_SECONDS = 15.0
+# A request DM a killed helper left behind; Telegram deletes only for 48 hours.
+PENDING_MAX_AGE_SECONDS = 48 * 3600
 
 
 class LoginError(RuntimeError):
@@ -311,6 +319,11 @@ def verify_hung_gcloud_completion(
     after = mtimes(list(before))
     if not all(after[path] != before[path] for path in before):
         return False
+    return tokens_work(gcloud, account, update_adc)
+
+
+def tokens_work(gcloud: str, account: str, update_adc: bool) -> bool:
+    """True when the account (and ADC, with update_adc) prints a token. Output goes to /dev/null."""
     commands = [[gcloud, "auth", "print-access-token", f"--account={account}"]]
     if update_adc:
         commands.append([gcloud, "auth", "application-default", "print-access-token"])
@@ -329,6 +342,165 @@ def verify_hung_gcloud_completion(
         if result.returncode != 0:
             return False
     return True
+
+
+class ElsewhereCheck:
+    """Notices that another flow refreshed the account while this helper waits.
+
+    It runs the token commands only after credentials.db changed since the
+    helper started, and once per change, so an older valid token or an
+    unrelated account's login is never taken for this account's login."""
+
+    def __init__(
+        self, gcloud: str, account: str, update_adc: bool,
+        before: dict[Path, Optional[int]],
+    ) -> None:
+        self.gcloud = gcloud
+        self.account = account
+        self.update_adc = update_adc
+        self.credentials = next((p for p in before if p.name == "credentials.db"), None)
+        self.checked = before.get(self.credentials) if self.credentials else None
+
+    def __call__(self) -> bool:
+        if self.credentials is None:
+            return False
+        current = mtimes([self.credentials])[self.credentials]
+        if current == self.checked:
+            return False
+        self.checked = current
+        return tokens_work(self.gcloud, self.account, self.update_adc)
+
+
+def wait_for_daily_logins(
+    account: str,
+    token_ok: Any,
+    *,
+    max_wait: float = DAILY_LOGINS_WAIT_SECONDS,
+    poll: float = DAILY_LOGINS_POLL_SECONDS,
+    live: Any = None,
+    sleep: Any = time.sleep,
+) -> bool:
+    """Waits for a live daily-logins run that covers the account. True if the token now works."""
+    from daily_logins_lock import covers, describe, live_run
+
+    live = live or live_run
+    record = live()
+    if not covers(record, account):
+        return False
+    print(
+        f"{describe(record)} is refreshing {account}. Waiting up to "
+        f"{max_wait / 60:g} min for it instead of starting a second login.",
+        flush=True,
+    )
+    deadline = time.monotonic() + max_wait
+    while True:
+        if token_ok():
+            print(f"daily-logins refreshed {account}; no login needed.", flush=True)
+            return True
+        if not covers(live(), account):
+            break
+        if time.monotonic() >= deadline:
+            print(
+                f"daily-logins is still running after {max_wait / 60:g} min and "
+                f"{account} still has no working token; starting this login.",
+                flush=True,
+            )
+            return False
+        sleep(poll)
+    if token_ok():
+        print(f"daily-logins refreshed {account}; no login needed.", flush=True)
+        return True
+    print(
+        f"daily-logins finished, but {account} still has no working token; "
+        "starting this login.",
+        flush=True,
+    )
+    return False
+
+
+def pending_dir() -> Path:
+    state = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local/state")
+    return Path(state) / "gcloud-login" / "pending"
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+class PendingLedger:
+    """Records a sent request DM until cleanup deletes it.
+
+    SIGKILL skips every cleanup handler. The next helper run on the same host
+    then finds the entry of the dead process and deletes that request and the
+    code-only replies after it."""
+
+    def __init__(self, transport: str, directory: Optional[Path] = None) -> None:
+        self.transport = transport
+        self.directory = directory or pending_dir()
+        self.path = self.directory / f"{os.getpid()}.json"
+
+    def record(self, message_id: int) -> None:
+        try:
+            self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            tmp = self.path.with_suffix(".tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as out:
+                json.dump({
+                    "pid": os.getpid(),
+                    "transport": self.transport,
+                    "message_id": message_id,
+                    "sent": time.time(),
+                }, out)
+            os.replace(tmp, self.path)
+        except OSError:
+            pass  # the ledger is a backstop; never fail a login over it
+
+    def clear(self) -> None:
+        try:
+            self.path.unlink()
+        except OSError:
+            pass
+
+    def sweep(self, bot: Any, deleter: Any) -> None:
+        """Deletes requests that dead helpers of this transport left behind."""
+        try:
+            entries = sorted(self.directory.glob("*.json"))
+        except OSError:
+            return
+        for entry in entries:
+            try:
+                data = json.loads(entry.read_text())
+                pid = int(data["pid"])
+                message_id = int(data["message_id"])
+                transport = str(data["transport"])
+                sent = float(data["sent"])
+            except (OSError, ValueError, KeyError, TypeError):
+                try:
+                    entry.unlink()
+                except OSError:
+                    pass
+                continue
+            if transport != self.transport or pid == os.getpid() or pid_alive(pid):
+                continue
+            stale = LoginAttempt(bot, deleter)
+            stale.request_message_id = message_id
+            result = stale.cleanup()
+            print(
+                "Found a login request that an earlier helper left when it was "
+                f"killed. {result.summary()}",
+                flush=True,
+            )
+            if result.ok or time.time() - sent > PENDING_MAX_AGE_SECONDS:
+                try:
+                    entry.unlink()
+                except OSError:
+                    pass
 
 
 def terminate_child(process: subprocess.Popen[bytes]) -> None:
@@ -431,9 +603,10 @@ class CleanupResult:
 class LoginAttempt:
     """Tracks every chat message one login request sent or consumed."""
 
-    def __init__(self, bot: Any, deleter: Any) -> None:
+    def __init__(self, bot: Any, deleter: Any, ledger: Optional[PendingLedger] = None) -> None:
         self.bot = bot
         self.deleter = deleter
+        self.ledger = ledger
         self.request_message_id = None  # type: Optional[int]
         self.reply_message_ids = []  # type: list[int]
         self.request_attempted = False
@@ -441,6 +614,8 @@ class LoginAttempt:
     def send_request(self, content: str) -> int:
         self.request_attempted = True
         self.request_message_id = self.bot.dm(content)
+        if self.ledger is not None:
+            self.ledger.record(self.request_message_id)
         return self.request_message_id
 
     def consumed_reply(self, message_id: int) -> None:
@@ -469,6 +644,8 @@ class LoginAttempt:
                 result.failed += 1
             else:
                 result.deleted += 1
+        if self.ledger is not None and result.ok:
+            self.ledger.clear()
         return result
 
 
@@ -479,7 +656,10 @@ def run_login(
     master_fd: int,
     gcloud: str,
     credentials_before: dict[Path, Optional[int]],
-) -> None:
+    completed_elsewhere: Any = None,
+) -> Optional[str]:
+    """Returns None after this login worked, or "elsewhere" when another flow
+    refreshed the account first."""
     request_id = secrets.token_hex(5)
     deadline = time.monotonic() + args.timeout
     output = ""
@@ -488,9 +668,15 @@ def run_login(
     next_poll = float("inf")
     poll_failures = 0
     target = host_label()
+    next_elsewhere = time.monotonic() + ELSEWHERE_CHECK_SECONDS
 
     try:
         while time.monotonic() < deadline:
+            if completed_elsewhere is not None and time.monotonic() >= next_elsewhere:
+                next_elsewhere = time.monotonic() + ELSEWHERE_CHECK_SECONDS
+                if completed_elsewhere():
+                    return "elsewhere"
+
             ready, _, _ = select.select([master_fd], [], [], 0.5)
             if ready:
                 updated_output = read_pty(master_fd, output)
@@ -558,6 +744,7 @@ def run_login(
         if return_code != 0:
             safe_tail = sanitize(output[-4000:], code)
             raise LoginError(f"Google rejected the authorization response: {safe_tail.strip()}")
+        return None
     except LoginError as error:
         raise LoginError(sanitize(str(error), code)) from None
     finally:
@@ -570,6 +757,14 @@ def orchestrate(args: argparse.Namespace) -> int:
     zulipctl = shutil.which("zulipctl")
     if not gcloud:
         raise LoginError("gcloud is not installed")
+    inside = args.inside_daily_logins or os.environ.get("DAILY_LOGINS_INSIDE") == "1"
+    if not inside and wait_for_daily_logins(
+        args.account,
+        lambda: tokens_work(gcloud, args.account, args.update_adc),
+        max_wait=args.daily_logins_wait,
+    ):
+        print("Google Cloud authentication completed by daily-logins. No login message was sent.", flush=True)
+        return 0
     if args.transport == "telegram":
         bot = deleter = telegram_transport(args.telegram_env)
     elif not zulipctl:
@@ -612,8 +807,11 @@ def login_with(args: argparse.Namespace, bot: Any, deleter: Any, gcloud: str) ->
     if args.update_adc:
         command.append("--update-adc")
 
+    ledger = PendingLedger(args.transport)
+    ledger.sweep(bot, deleter)
     return run_attempt(
-        args, LoginAttempt(bot, deleter), command, gcloud, credentials_before
+        args, LoginAttempt(bot, deleter, ledger), command, gcloud, credentials_before,
+        ElsewhereCheck(gcloud, args.account, args.update_adc, credentials_before),
     )
 
 
@@ -623,16 +821,21 @@ def run_attempt(
     command: Sequence[str],
     gcloud: str,
     credentials_before: dict[Path, Optional[int]],
+    completed_elsewhere: Any = None,
 ) -> int:
     previous = {sig: signal.getsignal(sig) for sig in INTERRUPT_SIGNALS}
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, raise_interrupted)
     failure = None  # type: Optional[str]
+    outcome = None  # type: Optional[str]
     process = None  # type: Optional[subprocess.Popen[bytes]]
     master_fd = None  # type: Optional[int]
     try:
         process, master_fd = spawn_gcloud(command)
-        run_login(args, attempt, process, master_fd, gcloud, credentials_before)
+        outcome = run_login(
+            args, attempt, process, master_fd, gcloud, credentials_before,
+            completed_elsewhere,
+        )
     except LoginError as error:
         failure = str(error)
     except (KeyboardInterrupt, Interrupted):
@@ -653,7 +856,14 @@ def run_attempt(
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
 
-    if failure is None:
+    if failure is None and outcome == "elsewhere":
+        print(
+            f"Google Cloud authentication completed elsewhere: {args.account} now "
+            "has a working token (another login, such as daily-logins, refreshed "
+            "it). Stopped this request.",
+            flush=True,
+        )
+    elif failure is None:
         print("Google Cloud authentication completed successfully.", flush=True)
     else:
         print(f"error: {sanitize(failure)}", file=sys.stderr, flush=True)
@@ -734,6 +944,9 @@ def self_test() -> int:
         os.close(master_fd)
 
     cleanup_self_test()
+    elsewhere_self_test()
+    daily_logins_wait_self_test()
+    ledger_self_test()
     print("self-test passed")
     return 0
 
@@ -783,10 +996,218 @@ def fake_gcloud(exit_code: int, before_url: str = "") -> list[str]:
 
 
 def run_fake(
-    command: Sequence[str], bot: FakeBot, deleter: FakeDeleter, timeout: int = 20
+    command: Sequence[str], bot: FakeBot, deleter: FakeDeleter, timeout: int = 20,
+    completed_elsewhere: Any = None, ledger: Optional[PendingLedger] = None,
 ) -> int:
     args = argparse.Namespace(account="juan@t0trade.com", update_adc=False, timeout=timeout)
-    return run_attempt(args, LoginAttempt(bot, deleter), command, "/bin/false", {})
+    return run_attempt(
+        args, LoginAttempt(bot, deleter, ledger), command, "/bin/false", {},
+        completed_elsewhere,
+    )
+
+
+def elsewhere_self_test() -> None:
+    import tempfile
+
+    global ELSEWHERE_CHECK_SECONDS
+    saved = ELSEWHERE_CHECK_SECONDS
+    ELSEWHERE_CHECK_SECONDS = 0.3
+    try:
+        # Another flow refreshes the account while the helper waits for a
+        # reply: it stops gcloud, deletes the request, and exits 0.
+        calls = []
+
+        def later() -> bool:
+            calls.append(1)
+            return len(calls) >= 3
+
+        bot, deleter = FakeBot([]), FakeDeleter()
+        started = time.monotonic()
+        assert run_fake(fake_gcloud(0), bot, deleter, completed_elsewhere=later) == 0
+        assert time.monotonic() - started < 10, "must not wait for the timeout"
+        assert bot.sent == [100] and deleter.deleted == [100], deleter.deleted
+        # A code reply that lands just as the other flow finishes is not
+        # submitted, and cleanup deletes it with the request.
+        bot, deleter = FakeBot([]), FakeDeleter()
+        calls.clear()
+
+        def later_with_reply(bot: FakeBot = bot) -> bool:
+            calls.append(1)
+            if len(calls) >= 3:
+                bot.replies.append((105, "4/late-code_1234567890"))
+                return True
+            return False
+
+        assert run_fake(fake_gcloud(0), bot, deleter, completed_elsewhere=later_with_reply) == 0
+        assert sorted(deleter.deleted) == [100, 105], deleter.deleted
+        # Never completed elsewhere: the normal timeout path still applies.
+        bot, deleter = FakeBot([]), FakeDeleter()
+        assert run_fake(fake_gcloud(0), bot, deleter, timeout=2,
+                        completed_elsewhere=lambda: False) == 1
+        assert deleter.deleted == [100]
+    finally:
+        ELSEWHERE_CHECK_SECONDS = saved
+
+    # The real check: no token command until credentials.db changes, then one
+    # per change; ADC is checked too with update_adc.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        creds = root / "credentials.db"
+        creds.write_bytes(b"old")
+        os.utime(creds, ns=(1_000_000_000, 1_000_000_000))
+        log = root / "calls"
+        fake = root / "gcloud"
+        fake.write_text(
+            "#!/bin/sh\n"
+            f'echo "$*" >> "{log}"\n'
+            'echo ya29.not-a-real-token\n'
+            f'test -e "{root}/ok"\n'
+        )
+        fake.chmod(0o700)
+        check = ElsewhereCheck(str(fake), "juan@t0trade.com", True, mtimes([creds]))
+        assert not check() and not log.exists(), "unchanged file: no gcloud call"
+        os.utime(creds, ns=(2_000_000_000, 2_000_000_000))
+        assert not check(), "changed but the token fails"
+        assert len(log.read_text().splitlines()) == 1
+        assert not check(), "same change is not checked twice"
+        assert len(log.read_text().splitlines()) == 1
+        (root / "ok").touch()
+        os.utime(creds, ns=(3_000_000_000, 3_000_000_000))
+        assert check(), "changed and both tokens work"
+        lines = log.read_text().splitlines()
+        assert lines[-2] == "auth print-access-token --account=juan@t0trade.com", lines
+        assert lines[-1] == "auth application-default print-access-token", lines
+
+
+def daily_logins_wait_self_test() -> None:
+    import contextlib
+    import io
+    import tempfile
+
+    def quiet(fn: Any) -> tuple[Any, str]:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            value = fn()
+        return value, out.getvalue()
+
+    t0 = "juan@t0trade.com"
+    run = {"accounts": [t0, "juan@s01issuer.com"], "label": "daily-logins", "pid": 1}
+    never = lambda: False  # noqa: E731
+
+    def token_after(n: int) -> Any:
+        calls = []
+
+        def ok() -> bool:
+            calls.append(1)
+            return len(calls) >= n
+        return ok
+
+    # No live run: return at once, without a token check.
+    checks = []
+    assert not wait_for_daily_logins(t0, lambda: checks.append(1), live=lambda: None)
+    assert checks == []
+    # A live run for the other account only: do not wait.
+    other = {"accounts": ["juan@s01issuer.com"]}
+    assert not wait_for_daily_logins(t0, never, live=lambda: other, sleep=lambda s: None)
+    # The run refreshes the token while it still runs (the 2026-12-23 case).
+    value, out = quiet(lambda: wait_for_daily_logins(
+        t0, token_after(3), live=lambda: run, sleep=lambda s: None))
+    assert value and "Waiting up to" in out and "no login needed" in out, out
+    # The run ends and the token still fails: start the login.
+    lives = [run, run, None]
+    value, out = quiet(lambda: wait_for_daily_logins(
+        t0, never, live=lambda: lives.pop(0) if lives else None, sleep=lambda s: None))
+    assert not value and "finished, but" in out, out
+    # The run ends and the final check passes.
+    lives = [run, None]
+    value, _ = quiet(lambda: wait_for_daily_logins(
+        t0, token_after(2), live=lambda: lives.pop(0) if lives else None, sleep=lambda s: None))
+    assert value
+    # The bound: still running after max_wait, start the login.
+    value, out = quiet(lambda: wait_for_daily_logins(
+        t0, never, live=lambda: run, max_wait=0.2, poll=0.05))
+    assert not value and "still running after" in out, out
+
+    # End to end with the real lock file, held by another process.
+    from daily_logins_lock import RunLock  # noqa: F401 - must import
+
+    saved = os.environ.get("XDG_STATE_HOME")
+    with tempfile.TemporaryDirectory() as tmp:
+        os.environ["XDG_STATE_HOME"] = tmp
+        try:
+            lock_script = str(Path(__file__).with_name("daily_logins_lock.py"))
+            holder = subprocess.Popen(
+                [sys.executable, lock_script, "hold", "--accounts", t0],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+            )
+            assert holder.stdout is not None
+            assert holder.stdout.readline().strip() == "locked"
+            value, out = quiet(lambda: wait_for_daily_logins(t0, token_after(2), poll=0.05))
+            assert value and "pid" in out, out
+            assert not wait_for_daily_logins("juan@s01issuer.com", never)
+            holder.kill()
+            holder.wait(timeout=5)
+            assert not wait_for_daily_logins(t0, never), "a killed holder is no live run"
+        finally:
+            if saved is None:
+                os.environ.pop("XDG_STATE_HOME", None)
+            else:
+                os.environ["XDG_STATE_HOME"] = saved
+
+
+def ledger_self_test() -> None:
+    import tempfile
+
+    late = "4/late-code_1234567890"
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        # A helper that runs normally clears its entry after cleanup.
+        ledger = PendingLedger("zulip", directory)
+        bot, deleter = FakeBot([]), FakeDeleter()
+        assert run_fake(fake_gcloud(0), bot, deleter, timeout=2, ledger=ledger) == 1
+        assert list(directory.glob("*.json")) == []
+        # A failed cleanup keeps the entry for the next run.
+        bot, deleter = FakeBot([]), FakeDeleter(fail=[100])
+        assert run_fake(fake_gcloud(0), bot, deleter, timeout=2, ledger=ledger) == 1
+        assert [p.name for p in directory.glob("*.json")] == [f"{os.getpid()}.json"]
+        ledger.clear()
+
+        # SIGKILL: a helper process dies while waiting for the reply, so it
+        # never cleans up. The next run deletes its request and the reply.
+        child_code = (
+            "import sys, time; sys.path.insert(0, sys.argv[1]);"
+            "import zulip_remote_login as z;"
+            "from pathlib import Path;"
+            "bot, deleter = z.FakeBot([]), z.FakeDeleter();"
+            "z.run_fake(z.fake_gcloud(0), bot, deleter, timeout=60,"
+            " ledger=z.PendingLedger('zulip', Path(sys.argv[2])))"
+        )
+        child = subprocess.Popen(
+            [sys.executable, "-c", child_code, str(Path(__file__).parent), tmp],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        )
+        assert child.stdout is not None
+        assert "Sent a private" in child.stdout.readline()
+        entry = directory / f"{child.pid}.json"
+        deadline = time.monotonic() + 5
+        while not entry.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert entry.exists()
+        # Another live helper's entry and another transport's entry stay.
+        live = directory / "1.json"
+        live.write_text(json.dumps({"pid": 1, "transport": "zulip", "message_id": 7, "sent": time.time()}))
+        child.kill()
+        child.wait(timeout=5)
+        assert entry.exists(), "SIGKILL leaves the entry"
+        telegram = PendingLedger("telegram", directory)
+        bot, deleter = FakeBot([(101, late)]), FakeDeleter()
+        telegram.sweep(bot, deleter)
+        assert deleter.deleted == [] and entry.exists(), "other transport: untouched"
+        bot, deleter = FakeBot([(101, late)]), FakeDeleter()
+        PendingLedger("zulip", directory).sweep(bot, deleter)
+        assert sorted(deleter.deleted) == [100, 101], deleter.deleted
+        assert not entry.exists() and live.exists()
+        live.unlink()
 
 
 def cleanup_self_test() -> None:
@@ -855,6 +1276,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--timeout", type=int, default=None, help=argparse.SUPPRESS
     )
     parser.add_argument("--update-adc", action="store_true")
+    parser.add_argument(
+        "--inside-daily-logins", action="store_true",
+        help="daily-logins itself runs this login; skip waiting for its run lock",
+    )
+    parser.add_argument(
+        "--daily-logins-wait", type=float, default=DAILY_LOGINS_WAIT_SECONDS,
+        help="seconds to wait for a live daily-logins run that covers the account",
+    )
     parser.add_argument("--self-test", action="store_true")
     return parser
 

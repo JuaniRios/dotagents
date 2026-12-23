@@ -7,7 +7,9 @@ description: >
   or inability to prompt, and when asked to authenticate gcloud remotely.
   Handles both Google accounts: juan@t0trade.com (T0) and juan@s01issuer.com
   (S01). Also completes the one-time Google sign-in of st0x-liquidity-client and
-  st0x-issuance-client the same way, on a host with no browser.
+  st0x-issuance-client the same way, on a host with no browser. Waits for a
+  running daily-logins run instead of starting a parallel login, and stops
+  its request once another flow has refreshed the account.
 allowed-tools: Bash(gcloud:*), Bash(zulipctl:*), Bash(python3:*), Bash(test:*), Bash(set:*), Bash(nu:*)
 ---
 
@@ -83,9 +85,12 @@ back on.
    of the miss (2026-11-11): a truncated `...to select an already authenticated
    account to use.` started a Zulip login hours after the daily logins had
    refreshed both T0 credentials.
-3. Confirm the helper and `~/.zuliprc-bot` are readable. Do not print either
+3. Check for a running `daily-logins` run (see "Wait for a running
+   daily-logins"). The helper does this itself, so this step only explains
+   its first output lines. Do not start a second login by hand while one runs.
+4. Confirm the helper and `~/.zuliprc-bot` are readable. Do not print either
    credential file or any environment values.
-4. Record the active account (`gcloud config get-value account`), then run
+5. Record the active account (`gcloud config get-value account`), then run
    the helper with the chosen `ACCOUNT`. The request stays open until the
    end of the local day (midnight on the host), so run the helper in the
    background and wait for it:
@@ -109,15 +114,21 @@ back on.
    only when the task needs S01 ADC (for example, a client library rather
    than the `gcloud` CLI), and say that this replaces the T0 ADC until the next
    T0 login.
-5. Tell the user only that a private Juan-Bot DM was sent and that the helper
-   is waiting. Do not repeat the authorization URL in agent chat.
-6. Wait for the helper to finish. It polls Zulip every 5 seconds, performs the
+6. Tell the user only that a private Juan-Bot DM was sent and that the helper
+   is waiting. Do not repeat the authorization URL in agent chat. If the
+   helper says it is waiting for daily-logins, tell the user that instead: no
+   DM was sent yet.
+7. Wait for the helper to finish. It polls Zulip every 5 seconds, performs the
    connectivity gate, generates a unique request ID, accepts only a newer
    code-only private DM from Juan, and never writes the authorization code to
-   stdout/stderr. When it finishes, on every outcome, it permanently deletes
-   the exact request and every code-only reply by ID, and reports how many
-   login messages it deleted.
-7. On success, independently verify without printing tokens:
+   stdout/stderr. Every 20 seconds it also checks whether another flow
+   already refreshed the account (see "Completed elsewhere"). When it
+   finishes, on every outcome, it permanently deletes the exact request and
+   every code-only reply by ID, and reports how many login messages it
+   deleted. To stop it early, send `SIGTERM` (`kill -TERM <helper pid>`), not
+   a tool's "stop task" button: that can send `SIGKILL`, which skips cleanup
+   (see "Stopping the helper").
+8. On success, independently verify without printing tokens:
 
    ```bash
    gcloud auth print-access-token --account="$ACCOUNT" >/dev/null
@@ -125,13 +136,73 @@ back on.
    ```
 
    `gcloud auth login` makes the new account active. After an S01 login,
-   restore the account recorded in step 4 with
+   restore the account recorded in step 5 with
    `gcloud config set account <recorded account>`, so T0 commands keep
    working. Pass `--account=juan@s01issuer.com` on every S01 `gcloud` command.
-8. Report the active account from `gcloud auth list`; do not report tokens,
+9. Report the active account from `gcloud auth list`; do not report tokens,
    authorization codes, OAuth URLs, credential paths, or credential contents.
-9. If invoked because a read-only operation failed, retry it exactly once. If
-   it still fails, report the exact non-secret error and stop.
+10. If invoked because a read-only operation failed, retry it exactly once. If
+    it still fails, report the exact non-secret error and stop.
+
+## Wait for a running daily-logins
+
+While `daily-logins` refreshes gcloud credentials on a host, it holds a run
+lock there: an exclusive `flock` on
+`~/.local/state/daily-logins/run.lock` (`$XDG_STATE_HOME` if set), with the
+accounts it refreshes written inside. On juan-dev-server the script holds it
+itself; on the Mac it holds it through an SSH session. The kernel drops the
+lock when the holder exits for any reason, crashes and `SIGKILL` included, so
+an old file never looks like a live run. Check it by hand with
+`python3 scripts/daily_logins_lock.py status` (prints the run or `none`).
+
+Before it starts a login, `zulip_remote_login.py` reads the lock. If a live
+run covers its account, it prints which run, sends nothing, and waits up to
+45 minutes (`--daily-logins-wait <seconds>`). Every 15 seconds it checks the
+token (`print-access-token`, plus ADC with `--update-adc`; output to
+`/dev/null`):
+
+- The token works: it prints "Google Cloud authentication completed by
+  daily-logins. No login message was sent." and exits 0.
+- The run ends and the token still fails: it starts its own login.
+- 45 minutes pass, the run still holds the lock, and the token still fails:
+  it starts its own login. The "Completed elsewhere" check then stops it if
+  daily-logins finishes first.
+
+daily-logins runs its own helper calls with `DAILY_LOGINS_INSIDE=1` so they
+do not wait on its own lock (`--inside-daily-logins` does the same by hand).
+Example of the race this prevents (2026-12-23): a PAM agent's token check on
+the Mac failed at 13:04:39 and it started a Zulip login at 13:04:52, while
+daily-logins was about to copy fresh credentials there (13:05:32). The Zulip
+request then waited for a reply that never came.
+
+## Completed elsewhere
+
+While it waits for the code reply (both transports), the helper checks every
+20 seconds whether `credentials.db` changed since it started. After each
+change it runs `gcloud auth print-access-token --account=<account>` (plus the
+ADC token with `--update-adc`), output to `/dev/null`. If they work, another
+flow refreshed the account (daily-logins, or a manual login). The helper then
+stops its `gcloud`, deletes the request and every code-only reply as usual,
+prints "Google Cloud authentication completed elsewhere: … Stopped this
+request.", and exits 0. The mtime condition keeps an old valid token, or
+another account's login, from being taken for this one.
+
+## Stopping the helper
+
+`SIGINT`, `SIGTERM`, and `SIGHUP` all run the full cleanup and print its
+summary. `SIGKILL` cannot be caught, so nothing is deleted. Agent "stop task"
+tools can send `SIGKILL` to the whole process tree: on 2026-12-23 a stopped
+helper printed only `[killed]`, with no cleanup summary, and was gone within
+3 seconds. So stop it with `kill -TERM <pid>` (find the pid with
+`pgrep -f zulip_remote_login.py`) and wait for its summary.
+
+As a backstop, the helper writes each request's message ID to
+`~/.local/state/gcloud-login/pending/<pid>.json` and removes the file after
+cleanup succeeds. At its next run on the same host and transport, the helper
+deletes each request whose process is dead (and the code-only replies after
+it), and reports "Found a login request that an earlier helper left when it
+was killed." It drops an entry after 48 hours, because Telegram allows
+deletion only for 48 hours.
 
 ## Ops client sign-in (liquidity and issuance)
 
@@ -184,7 +255,10 @@ python3 "$HOME/Github/dotagents/skills/gcloud-login/scripts/zulip_ops_client_log
   it. The helper deletes the request and every single-token reply on every
   outcome. The authorization code is single-use. PKCE binds it to the
   verifier that only the waiting client holds.
-- Run the helper's own check with `--self-test`.
+- Run the helper's own check with `--self-test`. The gcloud helper
+  (`zulip_remote_login.py --self-test`) and the lock module
+  (`daily_logins_lock.py --self-test`) have their own; none of them sends a
+  message or starts a real login.
 
 ## Zulip exchange
 
@@ -206,8 +280,9 @@ DM is the only message the helper sends (the issuance sign-in also sends its
 `ready` ask): it sends no success, failure, or
 timeout DM and reports the result on its own output instead.
 
-When the helper finishes, on every outcome (success, rejected code, timeout,
-error, Ctrl-C, or `SIGTERM`/`SIGHUP`), it permanently deletes these messages
+When the helper finishes, on every outcome (success, completed elsewhere,
+rejected code, timeout, error, Ctrl-C, or `SIGTERM`/`SIGHUP`), it
+permanently deletes these messages
 by their exact IDs with the Juan identity:
 
 - the bot request;
@@ -271,6 +346,9 @@ the user asks for Telegram.
 - Timeout or interrupt: terminate only the helper-owned gcloud child, delete
   the login messages, and report the sanitized error. Send no timeout DM.
   Start a new request on the next invocation. Never reuse a request ID or code.
+- Killed with `SIGKILL`: no cleanup ran. The next helper run on that host
+  deletes the left request (see "Stopping the helper"). Report that the
+  request DM may still be in the chat until then.
 - A code-only reply that arrives after cleanup ends is not deleted; a manual
   sweep of the DM by exact ID must remove it.
 - Cleanup failure: the helper exits non-zero and reports how many messages it

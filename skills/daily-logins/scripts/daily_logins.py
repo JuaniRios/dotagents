@@ -26,6 +26,8 @@ import shutil
 import sqlite3
 import subprocess
 import secrets
+import select
+import shlex
 import sys
 from pathlib import Path
 from typing import Callable, Optional
@@ -37,6 +39,7 @@ LOG_DIR = HOME / "Github/dotagents/data/daily-logins"
 TELEGRAM_ENV = "~/.config/telegram-bot.env"  # same path on the Mac
 sys.path.insert(0, str(HELPERS))
 from telegram_bot import INBOX_SOCKET, TelegramBot, TelegramError  # noqa: E402
+from daily_logins_lock import LockBusy, RunLock  # noqa: E402
 
 CONFIRM_HOURS = 12
 LOGIN_NAMES = {
@@ -93,6 +96,75 @@ STEPS = [
     "loopyloupe",
 ]
 MAC_STEPS = {"mac-copies", "mac-gcloud", "verify-mac", "loopyloupe"}
+# The run lock (gcloud-login/scripts/daily_logins_lock.py) tells a gcloud-login
+# helper on that host that this run is refreshing these accounts, so it waits
+# instead of starting a second login. Each lock drops after the last step that
+# can change that host's gcloud credentials.
+SERVER_LOCK_STEPS = {"server-gcloud-t0": T0, "server-gcloud-s01": S01}
+MAC_LOCK_STEPS = {"mac-copies": T0, "mac-gcloud": None}  # None: both accounts
+LOCK_SOURCE = HELPERS / "daily_logins_lock.py"
+INSIDE_ENV = "DAILY_LOGINS_INSIDE"  # tells the gcloud-login helper not to wait on this run
+
+
+def lock_accounts(steps: list[str], table: dict[str, Optional[str]]) -> list[str]:
+    accounts: set[str] = set()
+    for step in steps:
+        if step in table:
+            accounts |= {table[step]} if table[step] else {T0, S01}
+    return sorted(accounts)
+
+
+def last_lock_step(steps: list[str], table: dict[str, Optional[str]]) -> Optional[str]:
+    return next((s for s in reversed(steps) if s in table), None)
+
+
+class MacLock:
+    """Holds the run lock on the Mac through one SSH session.
+
+    The holder on the Mac keeps the lock until its stdin reaches EOF, so it
+    drops when this object releases it, when this script dies, or when the SSH
+    connection does. The lock module's source goes on the command line, so a
+    stale Mac checkout cannot break it."""
+
+    def __init__(self, run: "Run", accounts: list[str]) -> None:
+        self.proc: Optional[subprocess.Popen[str]] = None
+        source = base64.b64encode(LOCK_SOURCE.read_bytes()).decode()
+        script = (
+            f'{MAC_PATH}; exec python3 -c "$(echo {source} | base64 -D)" hold '
+            f"--accounts {','.join(accounts)} --label daily-logins@juan-dev-server"
+        )
+        assert "'" not in script
+        proc = subprocess.Popen(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
+             "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
+             MAC, f"/bin/bash -c {shlex.quote(script)}"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        )
+        assert proc.stdout is not None
+        ready, _, _ = select.select([proc.stdout], [], [], 30)
+        line = proc.stdout.readline().strip() if ready else ""
+        if line == "locked":
+            self.proc = proc
+            run.log(f"[mac] holding the daily-logins run lock for {', '.join(accounts)}")
+            return
+        self._stop(proc)
+        run.log(f"[mac] could not take the daily-logins run lock ({line or 'no answer'}); "
+                "a gcloud-login helper on the Mac will not know this run is refreshing it")
+
+    @staticmethod
+    def _stop(proc: subprocess.Popen[str]) -> None:
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+            proc.wait(timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            proc.kill()
+            proc.wait()
+
+    def release(self) -> None:
+        if self.proc is not None:
+            self._stop(self.proc)
+            self.proc = None
 
 
 class Run:
@@ -165,11 +237,14 @@ def gcloud_login(run: Run, account: str, update_adc: bool, host: str, remote: bo
         "--transport", "telegram",
         "--telegram-env", TELEGRAM_ENV,
     ] + (["--update-adc"] if update_adc else [])
+    # This run holds the lock the helper would wait on. An env var, not
+    # --inside-daily-logins, so a helper checkout older than this script still runs.
     if remote:
         helper = '"$HOME/Github/dotagents/skills/gcloud-login/scripts/zulip_remote_login.py"'
-        code = run.mac(f"set +x\npython3 {helper} {' '.join(args)}", inbox=True)
+        code = run.mac(f"set +x\n{INSIDE_ENV}=1 python3 {helper} {' '.join(args)}", inbox=True)
     else:
-        code = run.command(["python3", str(HELPERS / "zulip_remote_login.py"), *args])
+        code = run.command(["python3", str(HELPERS / "zulip_remote_login.py"), *args],
+                           env={INSIDE_ENV: "1"})
     ok = code == 0
     run.record(f"gcloud {account}{' + ADC' if update_adc else ''}", host,
                "ok" if ok else f"failed (helper exit {code})")
@@ -437,7 +512,68 @@ def confirm(run: Run, bot: TelegramBot, logins: list[str], hours: float) -> bool
     return True
 
 
+def self_test() -> int:
+    """Checks the run-lock logic offline: a fake ssh runs the Mac side locally."""
+    import tempfile
+    import time
+    from daily_logins_lock import covers, live_run
+
+    assert lock_accounts(STEPS, SERVER_LOCK_STEPS) == sorted([T0, S01])
+    assert lock_accounts(["server-gcloud-s01", "verify-server"], SERVER_LOCK_STEPS) == [S01]
+    assert lock_accounts(["verify-server"], SERVER_LOCK_STEPS) == []
+    assert lock_accounts(["mac-copies"], MAC_LOCK_STEPS) == [T0]
+    assert lock_accounts(STEPS, MAC_LOCK_STEPS) == sorted([T0, S01])
+    assert last_lock_step(STEPS, SERVER_LOCK_STEPS) == "server-gcloud-s01"
+    assert last_lock_step(STEPS, MAC_LOCK_STEPS) == "mac-gcloud"
+
+    class Log:
+        lines: list[str] = []
+
+        def log(self, line: str) -> None:
+            self.lines.append(line)
+
+    saved_path, saved_state = os.environ.get("PATH", ""), os.environ.get("XDG_STATE_HOME")
+    with tempfile.TemporaryDirectory() as tmp:
+        fake_ssh = Path(tmp) / "ssh"
+        # Runs the remote command string locally, as the Mac's login shell would.
+        fake_ssh.write_text('#!/bin/sh\nfor last; do :; done\nexec /bin/zsh -c "$last"\n')
+        fake_ssh.chmod(0o700)
+        os.environ["PATH"] = f"{tmp}:{saved_path}"
+        os.environ["XDG_STATE_HOME"] = tmp
+        try:
+            run = Log()
+            lock = MacLock(run, [T0, S01])  # type: ignore[arg-type]
+            assert lock.proc is not None, run.lines
+            assert covers(live_run(), T0) and covers(live_run(), S01)
+            assert live_run().get("label") == "daily-logins@juan-dev-server"
+            # A second run cannot take it; it logs and goes on without it.
+            second = MacLock(run, [T0])  # type: ignore[arg-type]
+            assert second.proc is None and "busy" in run.lines[-1], run.lines
+            lock.release()
+            assert live_run() is None, "release drops the Mac lock"
+            # This script dying drops it too: kill the ssh session.
+            lock = MacLock(run, [T0])  # type: ignore[arg-type]
+            assert lock.proc is not None
+            lock.proc.kill()
+            lock.proc.wait()
+            deadline = time.monotonic() + 5
+            while live_run() is not None and time.monotonic() < deadline:
+                time.sleep(0.1)
+            assert live_run() is None, "a dead ssh session drops the Mac lock"
+            lock.proc = None
+        finally:
+            os.environ["PATH"] = saved_path
+            if saved_state is None:
+                os.environ.pop("XDG_STATE_HOME", None)
+            else:
+                os.environ["XDG_STATE_HOME"] = saved_state
+    print("self-test passed")
+    return 0
+
+
 def main() -> int:
+    if sys.argv[1:] == ["--self-test"]:
+        return self_test()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--only", help="comma list of steps: " + ",".join(STEPS) + ", or 'mac'")
     parser.add_argument("--skip-mac", action="store_true")
@@ -481,6 +617,44 @@ def main() -> int:
             run.record("confirmation", "server", f"failed ({error})")
             return report(run, None)
 
+    server_lock: Optional[RunLock] = None
+    mac_lock: Optional[MacLock] = None
+    server_accounts = lock_accounts(steps, SERVER_LOCK_STEPS)
+    mac_accounts = lock_accounts(steps, MAC_LOCK_STEPS)
+    if server_accounts and not args.dry_run:
+        try:
+            server_lock = RunLock(server_accounts, "daily-logins")
+        except LockBusy as error:
+            run.record("run lock", "server", f"failed (another run is refreshing gcloud: {error})")
+            return report(run, bot)
+    if mac_accounts and not args.dry_run and run.mac("true", quiet=True) == 0:
+        mac_lock = MacLock(run, mac_accounts)
+    locks = Locks(server_lock, mac_lock, mac_accounts)
+    try:
+        return run_steps(run, bot, args, steps, logins, locks)
+    finally:
+        locks.release()
+
+
+class Locks:
+    def __init__(self, server: Optional[RunLock], mac: Optional[MacLock], mac_accounts: list[str]) -> None:
+        self.server, self.mac, self.mac_accounts = server, mac, mac_accounts
+
+    def release_server(self) -> None:
+        if self.server is not None:
+            self.server.release()
+
+    def release_mac(self) -> None:
+        if self.mac is not None:
+            self.mac.release()
+
+    def release(self) -> None:
+        self.release_mac()
+        self.release_server()
+
+
+def run_steps(run: Run, bot: TelegramBot, args: argparse.Namespace, steps: list[str],
+              logins: list[str], locks: Locks) -> int:
     active = subprocess.run(["gcloud", "config", "get-value", "account"],
                             capture_output=True, text=True).stdout.strip() or T0
 
@@ -499,6 +673,8 @@ def main() -> int:
     }
     mac_reachable = True
     last_login = next((s for s in reversed(steps) if s in LOGIN_NAMES), None)
+    last_server_lock = last_lock_step(steps, SERVER_LOCK_STEPS)
+    last_mac_lock = last_lock_step(steps, MAC_LOCK_STEPS)
     for step in steps:
         if step in MAC_STEPS:
             if mac_reachable and run.mac("true", quiet=True) != 0:
@@ -506,6 +682,8 @@ def main() -> int:
             if not mac_reachable:
                 run.record(step, "mac", "skipped (Mac not reachable over SSH; asleep or offline)")
                 continue
+            if locks.mac is None and step in MAC_LOCK_STEPS and not run.dry_run:
+                locks.mac = MacLock(run, locks.mac_accounts)  # the Mac woke up after the run started
         run.log(f"--- {step}")
         try:
             actions[step]()
@@ -514,8 +692,13 @@ def main() -> int:
         if step == "server-gcloud-s01":
             subprocess.run(["gcloud", "config", "set", "account", active],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if step == last_server_lock:
+            locks.release_server()
+        if step == last_mac_lock:
+            locks.release_mac()
         if logins and step == last_login and not args.dry_run:
             phone_done(run, bot, rest=steps[steps.index(step) + 1:])
+    locks.release()
     return report(run, bot)
 
 

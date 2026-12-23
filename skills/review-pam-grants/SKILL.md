@@ -9,7 +9,7 @@ description: >
   Use when asked to approve or check PAM, approve a tf-apply, prod-ssh, or
   app-deploy grant, or when a gated t0.devops or s01.devops apply is stuck on Await PAM
   approval.
-allowed-tools: Bash(gcloud:*), Bash(gh:*), Read, Grep
+allowed-tools: Bash(gcloud:*), Bash(gh:*), Bash(python3:*), Read, Grep
 ---
 
 # /review-pam-grants
@@ -65,7 +65,14 @@ for ACCOUNT in juan@t0trade.com juan@s01issuer.com; do
 done
 ```
 
-If either account is missing, expired, or reports a reauth error, run the
+If either account is missing, expired, or reports a reauth error, first
+check for a running `daily-logins` run:
+`python3 ~/Github/dotagents/skills/gcloud-login/scripts/daily_logins_lock.py status`.
+If it prints a run that lists the account, that run is refreshing it: tell
+the user so, wait for it (re-run the check every 30 seconds until the token
+works or `status` prints `none`), and do not start a parallel login. The
+`gcloud-login` helper also does this wait itself, for up to 45 minutes.
+Otherwise, or if the token still fails after the run ends, run the
 `gcloud-login` skill for that account. Do this always; do not tell the
 user to log in by hand and stop, and do not skip that org. Log in one
 account at a time. After the logins, run the check again. Do not continue

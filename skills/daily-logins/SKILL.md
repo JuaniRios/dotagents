@@ -63,6 +63,36 @@ fails its check on the Mac, the script falls back to a Telegram login on the
 Mac (the helper runs there, so the Mac needs the current helpers and
 `~/.config/telegram-bot.env`); that makes up to 7 prompts.
 
+## Run lock
+
+While a run refreshes gcloud credentials, it holds the daily-logins run lock
+on that host, so a `gcloud-login` helper started by an agent waits for the run
+instead of starting a second login for the same account (see the
+`gcloud-login` skill's "Wait for a running daily-logins"). The lock is an
+exclusive `flock` on `~/.local/state/daily-logins/run.lock` with the accounts
+written inside. The kernel drops it when its holder exits for any reason, so
+a crash or `SIGKILL` leaves no stale lock.
+
+- Server: taken after `go` (or at once with `--no-confirm`) for the accounts
+  of the selected `server-gcloud-*` steps, and dropped after the last of
+  them. If another run holds it, the run reports `run lock: failed` and
+  stops.
+- Mac: taken after `go` if the Mac answers, else just before the first Mac
+  gcloud step, for T0 (`mac-copies` copies the T0 ADC) and S01
+  (`mac-gcloud`). A Python holder on the Mac keeps it until its SSH session's
+  stdin ends, so it drops when the script releases it, dies, or loses the
+  connection (it also stops by itself after 4 hours). The lock module's
+  source goes on the command line, so an old Mac checkout cannot break it.
+  It is dropped after `mac-gcloud`, after the fallback logins too. If the Mac
+  holder cannot start, the log says so and the run goes on without it.
+- The run's own helper calls (server logins and the Mac fallback) run with
+  `DAILY_LOGINS_INSIDE=1`, so they do not wait on this run's lock.
+- `--dry-run` takes no lock. Check a host with `python3
+  ~/Github/dotagents/skills/gcloud-login/scripts/daily_logins_lock.py status`.
+- Offline check of this logic: `python3
+  ~/Github/dotagents/skills/daily-logins/scripts/daily_logins.py --self-test`
+  (a fake `ssh` runs the Mac side locally; nothing is sent).
+
 ## Prerequisites
 
 - Server: the `juan-bot` service running (else the helpers read Telegram
@@ -164,7 +194,9 @@ gcloud S01, liquidity production, liquidity staging, issuance).
    Copies go file to file or through an SSH stdin pipe, with mode 600.
 3. Never start the sign-ins without Juan's `go`, from the timer or by hand,
    unless Juan started the run himself (`--no-confirm`).
-4. One login exchange at a time, across both hosts.
+4. One login exchange at a time, across both hosts. The run lock tells
+   agent-started gcloud logins to wait; never remove `run.lock` by hand
+   (an old file holds no lock, so there is never a reason to).
 5. Never retry a failed login in a loop. Report it; the next run tries again.
 6. This skill refreshes sign-ins only. It grants no access and never runs a
    write or capital command.
