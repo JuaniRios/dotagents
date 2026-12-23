@@ -535,8 +535,17 @@ def self_test() -> int:
     saved_path, saved_state = os.environ.get("PATH", ""), os.environ.get("XDG_STATE_HOME")
     with tempfile.TemporaryDirectory() as tmp:
         fake_ssh = Path(tmp) / "ssh"
-        # Runs the remote command string locally, as the Mac's login shell would.
-        fake_ssh.write_text('#!/bin/sh\nfor last; do :; done\nexec /bin/zsh -c "$last"\n')
+        # Runs the remote `/bin/bash -c <script>` locally. Portable to the
+        # server (NixOS has no /bin/bash or /bin/zsh, and GNU base64 decodes
+        # with -d, not the Mac's -D); the real Mac command stays unchanged.
+        fake_ssh.write_text(
+            f"#!{sys.executable}\n"
+            "import os, shlex, shutil, sys\n"
+            "script = shlex.split(sys.argv[-1])[-1]\n"
+            "if sys.platform != 'darwin':\n"
+            "    script = script.replace('base64 -D', 'base64 -d')\n"
+            "os.execv(shutil.which('bash') or '/bin/sh', ['bash', '-c', script])\n"
+        )
         fake_ssh.chmod(0o700)
         os.environ["PATH"] = f"{tmp}:{saved_path}"
         os.environ["XDG_STATE_HOME"] = tmp
