@@ -80,20 +80,20 @@ asks for a draft, a push without review, or one PR with no follow-ups.
 
 ## Main session is a coordinator (T3 Code)
 
-In T3 Code, the main session only coordinates. It does not do the work itself.
+In T3 Code, keep the main session free for my questions, status checks and
+changes of direction, so that I never wait behind a long task.
 
-- Send every task that edits files, runs builds or tests, or takes more than
-  a few tool calls to a background `delegate_task`, with a full brief. Use
-  `isolation: "worktree"` when two delegates could touch the same repo.
+- Send work to a background `delegate_task`, with a full brief, when it is long
+  or splits into independent pieces: a ship-stack run, a full build and test
+  cycle, a wide investigation. Do work that takes a handful of tool calls
+  yourself. Prefer one delegate to several, and do not start one only to
+  re-check work. Use `isolation: "worktree"` when two delegates could touch the
+  same repo.
 - After you delegate, reply in one or two lines (what started, and the thread
   link) and end the turn. Do not wait for the result.
-- Keep the main session free for my questions, status checks and changes of
-  direction. When I ask for status, read the child with `t3_thread_read` and
-  summarize it.
+- When I ask for status, read the child with `t3_thread_read` and summarize it.
 - To change direction, cancel the delegate with `task_cancel` and start a new
   one with the corrected brief.
-- Do quick read-only questions inline when delegating would take longer than
-  the answer.
 - A delegate does its own work. It does not apply this rule or start more
   delegates. One exception: any agent, a delegate included, runs the
   Gemini 4 Neon drafter (T3 `antigravity` delegate or `agy`) that
