@@ -146,8 +146,9 @@ gcloud S01, liquidity production, liquidity staging, issuance).
 3. Logs in, one Telegram exchange at a time: gcloud T0 with ADC, gcloud S01
    (then sets the active account back), then `--force` sign-ins of liquidity
    production, liquidity staging, and issuance production. Each request
-   stays open until the end of the day (midnight on the host), not 15
-   minutes. The issuance client itself gives up 5 minutes after it prints
+   stays open until the end of the day the run started on (midnight on the
+   host), not 15 minutes. A sign-in whose turn comes after that midnight is
+   skipped and sends nothing. The issuance client itself gives up 5 minutes after it prints
    its link, so its helper first asks Juan to reply `ready`, sends the link
    only then, and asks again if the link runs out.
    Right after the last sign-in, the bot sends "You're done with the phone

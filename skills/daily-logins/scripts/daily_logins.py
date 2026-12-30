@@ -42,6 +42,8 @@ from telegram_bot import INBOX_SOCKET, TelegramBot, TelegramError  # noqa: E402
 from daily_logins_lock import LockBusy, RunLock  # noqa: E402
 
 CONFIRM_HOURS = 12
+# A sign-in request with less than this left in the day is not sent.
+MIN_REQUEST_SECONDS = 60
 LOGIN_NAMES = {
     "server-gcloud-t0": "gcloud T0",
     "server-gcloud-s01": "gcloud S01",
@@ -175,7 +177,23 @@ class Run:
         LOG_DIR.mkdir(parents=True, exist_ok=True)
         self.log_path = LOG_DIR / f"{dt.date.today().isoformat()}.log"
         self.log_file = self.log_path.open("a", encoding="utf-8")
-        self.log(f"=== run started {dt.datetime.now().isoformat(timespec='seconds')}")
+        started = dt.datetime.now()
+        # Every sign-in request of this run ends at the same time: the end of
+        # the day the run started on. A helper started after that sends nothing.
+        self.day_end = dt.datetime.combine(started.date() + dt.timedelta(days=1), dt.time())
+        self.log(f"=== run started {started.isoformat(timespec='seconds')}")
+
+    def seconds_left(self, now: Optional[dt.datetime] = None) -> int:
+        """Seconds until the end of the day this run started on; 0 once it is over."""
+        return max(0, int((self.day_end - (now or dt.datetime.now())).total_seconds()))
+
+    def request_timeout(self, credential: str, host: str) -> Optional[list[str]]:
+        """The helper's --timeout for a sign-in request, or None (and a result row) when the day is over."""
+        left = self.seconds_left()
+        if left < MIN_REQUEST_SECONDS and not self.dry_run:
+            self.record(credential, host, "skipped (the day ended before this request; nothing sent)")
+            return None
+        return ["--timeout", str(left)]
 
     def log(self, line: str) -> None:
         print(line, flush=True)
@@ -232,10 +250,14 @@ class Run:
 
 
 def gcloud_login(run: Run, account: str, update_adc: bool, host: str, remote: bool) -> bool:
+    timeout = run.request_timeout(f"gcloud {account}{' + ADC' if update_adc else ''}", host)
+    if timeout is None:
+        return False
     args = [
         "--account", account,
         "--transport", "telegram",
         "--telegram-env", TELEGRAM_ENV,
+        *timeout,
     ] + (["--update-adc"] if update_adc else [])
     # This run holds the lock the helper would wait on. An env var, not
     # --inside-daily-logins, so a helper checkout older than this script still runs.
@@ -277,6 +299,9 @@ def ops_login(run: Run, client: str, env: str) -> bool:
     if missing:
         run.record(f"{client} {env} sign-in", "server", f"failed (empty {missing}; no prompt sent)")
         return False
+    timeout = run.request_timeout(f"{client} {env} sign-in", "server")
+    if timeout is None:
+        return False
     token = CONFIG / f"st0x-{client}-client/oauth-{env}.json"
     before = token.stat().st_mtime_ns if token.exists() else None
     code = run.command([
@@ -284,6 +309,7 @@ def ops_login(run: Run, client: str, env: str) -> bool:
         "--client", client, "--env", env, "--force",
         "--transport", "telegram",
         "--telegram-env", TELEGRAM_ENV,
+        *timeout,
     ])
     if code == 0:
         run.record(f"{client} {env} sign-in", "server", "ok")
@@ -525,6 +551,25 @@ def self_test() -> int:
     assert lock_accounts(STEPS, MAC_LOCK_STEPS) == sorted([T0, S01])
     assert last_lock_step(STEPS, SERVER_LOCK_STEPS) == "server-gcloud-s01"
     assert last_lock_step(STEPS, MAC_LOCK_STEPS) == "mac-gcloud"
+
+    # One deadline for every request of a run: the end of the day it started
+    # on. After it, a sign-in step sends nothing and reports a skip.
+    class Day(Run):
+        def __init__(self) -> None:
+            self.dry_run, self.results, self.failed = False, [], set()
+            self.day_end = dt.datetime(2026, 12, 30)
+
+        def log(self, line: str) -> None:
+            pass
+
+    day = Day()
+    assert day.seconds_left(dt.datetime(2026, 12, 29, 23, 0)) == 3600
+    assert day.seconds_left(dt.datetime(2026, 12, 30, 0, 0, 7)) == 0
+    assert day.request_timeout("gcloud x", "server") is None and "skipped" in day.results[-1][2]
+    assert not gcloud_login(day, T0, False, "server", False) and len(day.results) == 2
+    assert not ops_login(day, "liquidity", "production")
+    day.day_end = dt.datetime.now() + dt.timedelta(hours=1)
+    assert 3590 <= int(day.request_timeout("gcloud x", "server")[1]) <= 3600
 
     class Log:
         lines: list[str] = []
